@@ -66,6 +66,101 @@ Se reprodujo lo que Pi 1.6.0 (`@earendil-works/pi-coding-agent`) envía a Ollama
 
 Conclusiones: Pi no acelera el modelo; añade ≈1100 tokens fijos por conversación (≈2,5 min de lectura en la Pi 4 cada vez que se pierde la caché) y deja ≈700 tokens libres de 2048 tras una sola ronda de herramienta. qwen2.5:0.5b no usa herramientas; qwen3:1.7b sí, pero razona mal el resultado. Además exige Node ≥ 22.19 y su herramienta `bash` no tiene permisos: un modelo pequeño ejecutaría órdenes sin control en el nodo. RAM de Node en la Pi: sin medir.
 
+### Turnos sobre un contexto compartido (pizarra) — recomendado (25-nov-2026)
+
+Idea: que las mascotas se turnen leyendo un contexto general del proyecto, incluso varias veces en el mismo nodo, para exprimir cada equipo con buena planificación. Medido en el A21s (`qwen2.5:0.5b`, contexto común de 909 tokens, dos roles seguidos):
+
+| Orden del prompt | 1.er turno (Búho) | 2.º turno (Erizo), mismo nodo |
+|---|---|---|
+| contexto común primero, rol después | 30,2 s de lectura | **1,2 s** (Ollama reutiliza el prefijo en caché) |
+| personalidad primero (orden actual) | 30,4 s | 31,0 s (no reutiliza nada) |
+
+Capacidad por noche de 8 h con turnos de 900 tokens de contexto + 400 de respuesta, a partir de las velocidades medidas: **Ocelote** ≈125 turnos en frío y ≈220 con el contexto en caché *(est.: la mejora de la caché solo se midió en el A21s)*; **A21s** ≈470 en frío y ≈890 en caché. Conclusión: de noche sobra capacidad para varias pasadas (borrador → crítica → revisión); el límite es la calidad de los modelos, no el tiempo.
+
+Reglas que se derivan para el ejecutor (pendientes de implementar):
+- Poner la pizarra del proyecto **al principio** y la personalidad/rol y la tarea **después**, para que el prefijo sea idéntico entre turnos.
+- Encadenar en el mismo nodo los turnos que comparten pizarra, sin intercalar otras peticiones: con `OLLAMA_NUM_PARALLEL=1` cualquier otra conversación (p. ej. un saludo) vacía la caché, y también se vacía al expirar `keep_alive` (10 min).
+- La caché no se comparte entre nodos: cada nodo paga una vez la lectura de la pizarra. Conviene que el nodo que lee más rápido (los celulares leen ≈30 tok/s; la Pi 4, ≈8–9) resuma la pizarra para los lentos.
+
+### Modelos MoE (mezcla de expertos) en los nodos — prometedor solo en Ocelote, sin medir (25-nov-2026)
+
+Un MoE solo activa una parte de sus parámetros por token, así que genera más rápido que un modelo denso del mismo tamaño total, pero **necesita todo el modelo en RAM**, y en nuestros nodos el límite es la RAM. Lo que hay en la biblioteca de Ollama (consultada el 25-nov-2026):
+
+| Modelo | Descarga | ¿Cabe? |
+|---|---|---|
+| `granite3.1-moe:1b` / `:3b` | 1,4 GB / 2,0 GB | sí en Ocelote (4 GB) y probablemente en los celulares; no en las Pi 3 (1 GB) |
+| `qwen3:30b` (30B, 3B activos) | 19 GB | no |
+| `lfm2:24b` (24B, 2B activos) | 14 GB | no |
+| `granite4` 7b-a1b-h | sin tamaño publicado | dudoso en 4 GB |
+
+Sin verificar: los parámetros activos de `granite3.1-moe` (la página no los da), su calidad en español y si sigue bien las instrucciones de encomienda. Un MoE no reduce el coste fijo del prompt de Pi (sigue ocupando ~1200 de 2048 tokens), así que no cambia esa evaluación.
+
+### Inkling 2 Mini (Thinking Machines, 20-nov-2026) — no cabe en ningún nodo (25-nov-2026)
+
+Según su anuncio y su ficha de Ollama: transformer «en bucle» (12 de sus 24 capas se ejecutan tres veces por token) con MoE de 128 expertos por capa; 26,4B parámetros en total y 5,4B activos por token; contexto de 1M; Apache 2.0. Las etiquetas de Ollama pesan **18–20 GB** y piden un Mac de 32 GB o más; Linux/ARM y Android no se mencionan (hay GGUF de Unsloth para llama.cpp). No hay variantes más pequeñas. El español no se menciona.
+
+- **En los nodos (máx. 3,8 GB de RAM en Ocelote):** no se puede cargar. Ollama rechaza un modelo que no cabe en memoria. Con llama.cpp y lectura desde disco (`mmap`) sería teóricamente posible, pero cada token leería unos 3 GB de pesos activos desde la SD (≈50 MB/s): del orden de un minuto por token *(est.)*, y no consta que su arquitectura funcione en ARM. No lo recomiendo ni con 12 h de noche.
+- **Fuera de los nodos:** el portátil de desarrollo tiene 31 GiB de RAM (25 ocupados en el momento de medir). Podría ejecutarlo de noche como un nodo grande, quizá el del Armiño (pregunta abierta 5), si se deja encendido y no es un equipo de trabajo con restricciones. Sin probar.
+
+### Varios modelos por nodo, cargados según la tarea — recomendado (25-nov-2026)
+
+Ollama guarda varios modelos en disco y carga el que se pide; con `OLLAMA_MAX_LOADED_MODELS=1` (lo que configuran los scripts) cambiar de modelo descarga el anterior. Medido en Ocelote: cargar `qwen3:1.7b` tarda **≈35 s** desde la SD la primera vez y **4,2 s** si sigue en la caché del sistema. Con una noche de 8–12 h, una docena de cambios cuesta minutos: el tiempo deja de ser el límite y lo son la RAM (un modelo a la vez; en las Pi 3, solo de ≤0,6B) y el disco (Ocelote tiene 48 GB libres; el resto, sin medir).
+
+Consecuencias:
+- ~~Con tiempo de sobra, Ocelote puede usar `qwen3:4b` de noche para la calidad.~~ Medido el 2-dic-2026: 1,2–1,4 tok/s y 2,9 GB, y razona aunque se le pida que no (ver «Ollama frente a llama.cpp»). El candidato para Ocelote es LFM3-1.7B.
+- El ejecutor debería **agrupar los turnos por nodo, modelo y pizarra**: cada cambio de modelo vacía la caché de prefijo (ver «Turnos sobre un contexto compartido»).
+- Patrón posible: borrador con el modelo pequeño, crítica y revisión con el grande, todo en la misma noche y en el mismo nodo.
+
+Sin medir: el cambio de modelo en los celulares. La prueba se cortó porque Android desconectó el A21s a mitad (Termux/Tailscale en segundo plano, ver `deploy/README_instalacion.md` §3).
+
+### Modelos pequeños recientes (≤ 4B) — LFM3-1.7B, medido en Ocelote: el mejor candidato (2-dic-2026)
+
+Verificado en fichas oficiales (Liquid AI, Ollama) salvo donde se indica. Lo que importa aquí es RAM, velocidad en CPU ARM, español y seguir instrucciones/herramientas:
+
+| Modelo | Tamaño a 4 bits | Español | Notas | Encaje |
+|---|---|---|---|---|
+| **LFM3-1.7B** (Liquid AI, 27-oct-2026) | ≈1 GB | sí | denso híbrido: 13 capas de convolución corta + 11 de atención (5 de ventana deslizante); 256K de contexto; herramientas nativas; Liquid dice que decodifica 1,8–2,8× más rápido que el siguiente modelo (medido por ellos, llama.cpp Q4_0); razonamiento activado por defecto y desactivarlo «puede ser inconsistente»; requiere llama.cpp b11960 o posterior; licencia LFM Open v1.0 (gratis por debajo de 10 M$ de ingresos, según fuentes secundarias) | **Ocelote y celulares**; no en Pi 3 |
+| Qwen3.5 0.8b / 2b / 4b | 1,2–1,3 / 2,7–3,1 / 3,3–4,0 GB en Ollama | 201 idiomas (no nombra el español) | incluyen visión, por eso pesan más que Qwen3 | 0.8b quizá en celulares; peor relación tamaño/beneficio que lo actual |
+| Gemma 4 E2B | 4,6–7,5 GB en Ollama (5,1B con embeddings) | no lo dice | ≈2,5 tok/s en Pi 4 con llama.cpp según un blog: más lento que qwen3:1.7b (3,2 medido) | no aporta |
+| LFM2.5-350M / -230M, granite4:350m (708 MB) | < 0,7 GB | sin verificar | | **alternativas para las Pi 3 (1 GB)**, frente a qwen3:0.6b (523 MB) |
+
+El razonamiento activado por defecto (LFM3, Qwen3.5) gasta el contexto de 2048 tokens aunque el tiempo sobre: hay que comprobar que se puede apagar.
+
+Medido en Ocelote el 2-dic-2026 (detalle en «Ollama frente a llama.cpp»): **LFM3-1.7B** Q4_K_M ocupa 1234 MB y genera a 3,0–3,2 tok/s, frente a 1696 MB y 2,5–3,0 tok/s de qwen3:1.7b. Con `enable_thinking: false` **no razonó** y contestó en español natural. Misma petición de prueba (lista de la compra para tres cenas, agrupada por tipo de alimento):
+- qwen3:1.7b: listas sin sentido («pasta de dente», «ensalada de brócoli»).
+- LFM3-1.7B: cantidades razonables y bien redactadas, pero agrupó por plato y no por tipo de alimento, y cambió la tortilla de patatas por «tortillas de maíz».
+
+Es una sola respuesta, no una evaluación de calidad; antes de cambiar el modelo de Ocelote hay que probarlo con encomiendas reales.
+
+### Ollama frente a llama.cpp en los nodos — recomendado migrar, medido en Ocelote (2-dic-2026)
+
+Medido en Ocelote (Pi 4, 4 hilos, llama.cpp `02227e8`, Ollama 0.40.16) con `deploy/bench_motor.py`: mismo GGUF de qwen3:1.7b en los dos motores, prompt de ≈490 tokens, `num_ctx 2048`, temperatura 0. Sin fallos en ningún paso; la Pi pasó de 41,8 °C a 68,6 °C en 1 h 18 min sin frenarse (`throttled=0x0`).
+
+| Motor · modelo | Lectura (tok/s) | Generación (tok/s) | Prompt en frío → con caché | RAM |
+|---|---|---|---|---|
+| Ollama · qwen3:1.7b | 8,8 | 2,65 | 55,8 s → 1,9 s | ≈1,7 GB (memoria disponible: 3557 → 1883 MB) |
+| llama-server · qwen3:1.7b | 8,2 | 2,53 (llama-bench: 2,97) | 60,0 s → 2,0 s | 1696 MB |
+| llama-server · qwen3:1.7b, caché KV q8_0 | 7,9 | 2,75 | – | 1567 MB (−129 MB) |
+| llama-server · **LFM3-1.7B** Q4_K_M | 8,4 | **3,04** (llama-bench: 3,21) | – | **1234 MB** |
+| llama-server · qwen3:4b | 3,3 | 1,19 (llama-bench: 1,43) | – | 2885 MB |
+| + borrador qwen3:0.6b (1.7b / 4b) | – | 2,53 / 1,19 | – | 1743 / 2908 MB |
+
+**Guardar y restaurar la caché** (`--slot-save-path`, `POST /slots/0?action=save|restore`): 620 tokens de pizarra → archivo de 67 MB, guardado en 142 ms y restaurado en 81 ms, **después de reiniciar el servidor**; la siguiente petición solo leyó 13 tokens nuevos (2,0 s en vez de 60 s). Esto no existe en Ollama, donde la caché se pierde al cambiar de modelo, al atender otra petición o a los 10 min.
+
+Conclusiones:
+- **Velocidad: empate.** Con el mismo modelo, lectura y generación son iguales dentro del ruido (Ollama lleva llama.cpp dentro). La caché de prefijo también funciona igual en los dos (≈2 s en caché frente a ≈56–60 s en frío).
+- **La razón para migrar es guardar la caché en disco:** cada mascota puede retomar la pizarra en ≈2 s aunque entre medias se haya cargado otro modelo o se haya reiniciado el nodo. Con turnos de varios modelos por noche, eso evita ≈1 min de lectura por turno en la Pi 4. Coste en disco: ≈110 KB por token de qwen3:1.7b, ≈220 MB una pizarra de 2048 *(est.)*.
+- **LFM3-1.7B solo funciona con llama.cpp** (en Ollama, sin verificar) y es mejor que qwen3:1.7b en todo lo medido: −27 % de RAM, +20 % de generación y una respuesta de prueba más coherente (ver «Modelos pequeños recientes»).
+- **La caché KV en q8_0** ahorra 129 MB con 2048 de contexto sin perder velocidad apreciable: poco en Ocelote, mucho en las Pi 3 de 1 GB.
+- **qwen3:4b no compensa en la Pi 4:** genera a 1,2–1,4 tok/s y en la prueba de chat pensó los 300 tokens aunque se le pidió que no (`enable_thinking: false`) y devolvió el texto vacío. Probablemente la etiqueta `qwen3:4b` de Ollama apunta ya a la versión *Thinking-2507*, que siempre razona *(sin verificar)*. Si se quiere un modelo grande, habría que probar la variante *Instruct-2507*.
+- **La decodificación especulativa no sirve tal como se probó:** el servidor cargó el borrador (lo dice su registro), pero los contadores `spec_decode_*` quedaron a 0 (no propuso ningún token) y la generación no mejoró. Causa sin averiguar; con 4 núcleos que comparten borrador y modelo principal, tampoco se espera mucho. Descartada por ahora.
+- El tiempo de carga no es comparable: Ollama tardó 63 s leyendo de la SD y llama.cpp 3 s porque el mismo archivo ya estaba en la caché del sistema.
+
+Coste de la migración: `probe.py` habla la API de Ollama (`/api/version`, `/api/tags`, `/api/chat`); `llama-server` expone `/health`, `/v1/models`, `/completion` y chat compatible con OpenAI (`chat_template_kwargs` para apagar el razonamiento). Hace falta un adaptador por mascota (`backend: ollama | llamacpp`) para que convivan durante la migración, y reescribir `deploy/` (compilar llama.cpp en cada Pi, ≈30–40 min en la Pi 4 *(est.)*; en Termux, sin probar) y bajar los GGUF a mano. El lobby (Pi 2 B) no cambia.
+
+Sin medir: llama.cpp en los celulares y en las Pi 3, el modo router (`--models-dir`) y la calidad de LFM3 en encomiendas reales (solo hay una respuesta de prueba).
+Script: `deploy/bench_motor.py` (fases `preparar` y `medir`). La RAM de Ollama de esta tabla sale de la memoria disponible: el script contaba solo el proceso llamado `ollama` (dio 41 MB) y ya está corregido para sumar todos los procesos de Ollama y la memoria usada; la corrección no se ha ejecutado en hardware.
+
 ## 5. Decisiones ya tomadas
 
 - **Encomiendas nocturnas:** las tareas se programan y se ejecutan de noche (según el horario del usuario); de día se planifica. Las capacidades de los nodos irán como acciones JSON acotadas que reparte el lobby, no como un agente en cada nodo.
