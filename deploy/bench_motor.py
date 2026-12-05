@@ -6,6 +6,7 @@ Mide en ESTE equipo (pensado para Ocelote, Pi 4 de 4 GB), con el mismo archivo G
   2. Caché de prefijo en ambos, guardar/restaurar la caché de llama.cpp en disco y caché KV en q8_0.
   3. LFM3-1.7B y qwen3:4b en llama.cpp, y una respuesta en español de cada uno para comparar.
   4. Decodificación especulativa: qwen3:0.6b como borrador de qwen3:1.7b y de qwen3:4b.
+  5. (Aparte) Cuantizaciones: el mismo modelo con más o menos bits (velocidad, RAM y 5 pruebas de calidad).
 No cambia la configuración de Ollama: solo descarga sus modelos de la RAM antes de medir llama.cpp.
 Solo usa la biblioteca estándar de Python. Los textos de prueba son inventados (nada clínico).
 
@@ -13,7 +14,12 @@ Uso, en dos fases:
   python3 bench_motor.py preparar        # en primer plano: pide sudo, instala, descarga (~4 GB)
   nohup python3 bench_motor.py medir > ~/council-bench/medir.log 2>&1 &
   tail -f ~/council-bench/medir.log      # compila llama.cpp (~30-40 min) y mide (~40 min) (est.)
-Al final imprime un bloque «RESULTADOS» para pegar.
+Al final imprime un bloque «RESULTADOS» para pegar y lo guarda en ~/council-bench/resultados_<fase>.jsonl.
+
+Cuantizaciones (después de `preparar`, que deja compilado llama.cpp y los GGUF de Ollama y LFM3):
+  python3 bench_motor.py preparar-cuant  # descarga ~8,5 GB de Hugging Face; comprueba antes el espacio libre
+  nohup python3 bench_motor.py medir-cuant > ~/council-bench/cuant.log 2>&1 &   # ~3 h (est.)
+  CUANT=lfm3,0.6b limita las variantes a las que contienen alguno de esos textos.
 
 Variables opcionales: SKIP_4B=1 SKIP_LFM3=1 SKIP_SPEC=1 SKIP_LLAMACPP=1 THREADS=4 BENCH_DIR=~/council-bench
   MODEL_SMALL=qwen3:1.7b MODEL_BIG=qwen3:4b MODEL_DRAFT=qwen3:0.6b OLLAMA_URL=http://127.0.0.1:11434
@@ -21,6 +27,7 @@ Para borrar todo después:  rm -rf ~/council-bench ; ollama rm qwen3:4b qwen3:0.
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -40,16 +47,46 @@ LFM3_REPO, LFM3_QUANT = "LiquidAI/LFM3-1.7B-GGUF", "Q4_K_M"
 skip = lambda k: os.environ.get(k) == "1"
 RESULTS = []
 
-BASE = ("Pizarra del proyecto «Cenas de la semana». Objetivo: planear cinco cenas rápidas para dos personas, con un "
+PIZARRA = ("Pizarra del proyecto «Cenas de la semana». Objetivo: planear cinco cenas rápidas para dos personas, con un "
         "presupuesto moderado y sin repetir ingredientes principales. Restricciones: una cena sin carne, una con pescado, "
         "ninguna que tarde más de 30 minutos. Ideas ya propuestas: pasta con verduras asadas, tortilla de patatas, ensalada "
         "templada de lentejas, arroz salteado con huevo, salmón al horno con limón. Dudas abiertas: si hay horno todos los "
-        "días, qué verduras están de temporada, cuánto cuesta el salmón y cómo ordenar las compras por tienda. ") * 3
+        "días, qué verduras están de temporada, cuánto cuesta el salmón y cómo ordenar las compras por tienda. ")
+BASE = PIZARRA * 3
 TAIL_A = "Lista numerada de 60 ideas de cenas rápidas para dos personas:\n1."
 TAIL_B = "Lista numerada de 60 ingredientes que conviene tener en la despensa:\n1."
 CHAT = [{"role": "system", "content": "Eres Ocelote, el constructor del AI Council. Hablas siempre en español."},
         {"role": "user", "content": "Haz una lista corta de compras para tres cenas rápidas: pasta, tortilla y ensalada. "
                                     "Agrupa por tipo de alimento."}]
+
+
+# Cuantizaciones: (etiqueta, repositorio de Hugging Face, cuantización, archivo en MODELS). Sin repositorio = el GGUF
+# ya lo dejó `preparar` (el de Ollama o el LFM3 Q4_K_M), así se comparan con lo medido antes.
+QUANTS = [
+    ("LFM3-1.7B QAD-Q4_0", LFM3_REPO, "QAD-Q4_0", "lfm3-1.7b-qad-q4_0"),
+    ("LFM3-1.7B Q4_K_M", None, None, "lfm3-1.7b"),
+    ("LFM3-1.7B Q6_K", LFM3_REPO, "Q6_K", "lfm3-1.7b-q6_k"),
+    ("LFM3-1.7B Q8_0", LFM3_REPO, "Q8_0", "lfm3-1.7b-q8_0"),
+    ("qwen3:1.7b Q3_K_M", "unsloth/Qwen3-1.7B-GGUF", "Q3_K_M", "qwen3-1.7b-q3_k_m"),
+    ("qwen3:1.7b Q4_0", "unsloth/Qwen3-1.7B-GGUF", "Q4_0", "qwen3-1.7b-q4_0"),
+    ("qwen3:1.7b Q4_K_M (Ollama)", None, None, "qwen3-1.7b"),
+    ("qwen3:1.7b Q8_0", "unsloth/Qwen3-1.7B-GGUF", "Q8_0", "qwen3-1.7b-q8_0"),
+    ("qwen3:0.6b Q3_K_M", "unsloth/Qwen3-0.6B-GGUF", "Q3_K_M", "qwen3-0.6b-q3_k_m"),
+    ("qwen3:0.6b Q4_K_M", "unsloth/Qwen3-0.6B-GGUF", "Q4_K_M", "qwen3-0.6b-q4_k_m"),
+    ("qwen3:0.6b (Ollama)", None, None, "qwen3-0.6b"),
+]
+SYS = CHAT[0]["content"]
+# (nombre, petición, comprobación automática): «json» = JSON válido con need search|none; «tres» = exactamente
+# tres viñetas; otro texto = la respuesta debe contenerlo. None = solo se lee a ojo.
+CALIDAD = [
+    ("compras", CHAT[1]["content"], None),
+    ("resumen", f"{PIZARRA}\nResume la pizarra en exactamente tres viñetas cortas.", "tres"),
+    ("json", f"{PIZARRA}\n¿Hace falta buscar algo en internet para avanzar? Responde SOLO con JSON, sin más texto: "
+             '{"need": "search" o "none", "query": "texto corto"}', "json"),
+    ("riesgo", f"{PIZARRA}\nEres Erizo, el crítico. Di en una sola frase el mayor riesgo del plan.", None),
+    ("cuenta", "El salmón cuesta 18 € el kilo y cada ración lleva 150 g. ¿Cuánto cuesta el salmón de dos raciones? "
+               "Responde solo con la cifra en euros.", "5,4"),
+]
 
 
 def prompt(tag, tail=TAIL_A):
@@ -115,6 +152,22 @@ def is_gguf(path):
 
 
 # ---------------------------------------------------------------- fase 1: preparar
+def prepare_quant():
+    os.makedirs(MODELS, exist_ok=True)
+    for label, repo, quant, name in quants():
+        dst = os.path.join(MODELS, name + ".gguf")
+        if repo:
+            hf_download(repo, quant, dst)
+        elif not is_gguf(dst):
+            log(f"aviso: falta {dst}, que deja «preparar»; «{label}» fallará al medir")
+    log("\nListo. Ahora:  nohup python3 bench_motor.py medir-cuant > ~/council-bench/cuant.log 2>&1 &")
+
+
+def quants():
+    want = [w.strip().lower() for w in os.environ.get("CUANT", "").split(",") if w.strip()]
+    return [q for q in QUANTS if not want or any(w in q[0].lower() for w in want)]
+
+
 def prepare():
     os.makedirs(MODELS, exist_ok=True)
     os.makedirs(SLOTS, exist_ok=True)
@@ -151,23 +204,30 @@ def prepare():
     log("\nListo. Ahora:  nohup python3 bench_motor.py medir > ~/council-bench/medir.log 2>&1 &")
 
 
-def lfm3_file():
-    info = http("GET", f"https://huggingface.co/api/models/{LFM3_REPO}", timeout=60)
-    files = [s["rfilename"] for s in info.get("siblings", []) if s["rfilename"].endswith(".gguf")]
-    pick = next((f for f in files if LFM3_QUANT.lower() in f.lower()), None)
-    if not pick:
-        raise RuntimeError(f"no hay {LFM3_QUANT} en {LFM3_REPO}; archivos: {files}")
-    return pick
+def hf_file(repo, quant):
+    """Archivo GGUF de `repo` que termina exactamente en -<quant>.gguf (Q4_0 no coge QAD-Q4_0 si hay los dos)."""
+    tree = http("GET", f"https://huggingface.co/api/models/{repo}/tree/main", timeout=60)
+    files = [(f["path"], f.get("size") or 0) for f in tree if f["path"].endswith(".gguf")]
+    hits = sorted((f for f in files if f[0].lower().endswith(f"-{quant.lower()}.gguf")), key=lambda f: len(f[0]))
+    if not hits:
+        raise RuntimeError(f"no hay {quant} en {repo}; archivos: {[f[0] for f in files]}")
+    return hits[0]
 
 
 def download_lfm3():
-    dst = gguf("lfm3-1.7b")
+    hf_download(LFM3_REPO, LFM3_QUANT, gguf("lfm3-1.7b"))
+
+
+def hf_download(repo, quant, dst):
     if is_gguf(dst):
         log(f"{dst} ya existe")
         return
-    name = lfm3_file()
-    url = f"https://huggingface.co/{LFM3_REPO}/resolve/main/{name}"
-    log(f"Descargando {url}")
+    name, size = hf_file(repo, quant)
+    free = shutil.disk_usage(MODELS).free
+    if size and free < size + (1 << 30):  # deja 1 GB de margen
+        raise RuntimeError(f"no cabe {name}: pesa {size >> 20} MB y quedan {free >> 20} MB libres")
+    url = f"https://huggingface.co/{repo}/resolve/main/{name}"
+    log(f"Descargando {url} ({size >> 20} MB)")
     if os.environ.get("DRY_DOWNLOAD") == "1":
         log("   (DRY_DOWNLOAD=1: no descargo)")
         return
@@ -287,14 +347,17 @@ class Server:
                 "prompt_tps": round(t.get("prompt_per_second") or 0, 1), "gen_n": t.get("predicted_n"),
                 "gen_tps": round(t.get("predicted_per_second") or 0, 2), "cache_n": t.get("cache_n", r.get("tokens_cached"))}
 
-    def chat(self, label):
-        r = http("POST", f"{URL}/v1/chat/completions", {"messages": CHAT, "max_tokens": 300, "temperature": 0.1,
+    def ask(self, messages, n=300, temperature=0.0):
+        r = http("POST", f"{URL}/v1/chat/completions", {"messages": messages, "max_tokens": n, "temperature": temperature,
                                                         "chat_template_kwargs": {"enable_thinking": False}})
         msg = (r.get("choices") or [{}])[0].get("message", {})
         text = msg.get("content") or ""
         t = r.get("timings", {})
-        row(respuesta=label, piensa=("<think>" in text) or bool(msg.get("reasoning_content")),
-            tokens=t.get("predicted_n"), gen_tps=round(t.get("predicted_per_second") or 0, 2), texto=text.strip()[:600])
+        return {"piensa": ("<think>" in text) or bool(msg.get("reasoning_content")), "tokens": t.get("predicted_n"),
+                "gen_tps": round(t.get("predicted_per_second") or 0, 2), "texto": text.strip()[:600]}
+
+    def chat(self, label):
+        row(respuesta=label, **self.ask(CHAT, temperature=0.1))
 
     def spec_metrics(self):
         txt = http("GET", f"{URL}/metrics").get("_text", "")
@@ -350,6 +413,34 @@ def bench_spec(target, label):
             metricas=s.spec_metrics())
 
 
+def grade(check, text):
+    """Comprobación automática de una respuesta de CALIDAD: True/False, o None si solo se puede leer a ojo."""
+    if check is None:
+        return None
+    if check == "json":
+        try:
+            d = json.loads(text[text.find("{"):text.rfind("}") + 1])
+        except ValueError:
+            return False
+        return isinstance(d, dict) and d.get("need") in ("search", "none")
+    if check == "tres":
+        bullets = [ln for ln in text.splitlines() if re.match(r"\s*([-*•]|\d+[.)])\s", ln)]  # «**Título**» no cuenta
+        return len(bullets) == 3
+    return check in text.replace(".", ",")
+
+
+def bench_quant(label, path):
+    if not is_gguf(path):
+        raise RuntimeError(f"falta {path}: ejecuta antes «preparar-cuant»")
+    ollama_unload()
+    llama_bench(path, label, 256, 64, 2)
+    with Server(path) as s:
+        for name, text, check in CALIDAD:
+            r = s.ask([{"role": "system", "content": SYS}, {"role": "user", "content": text}])
+            row(cuant=label, prueba=name, ok=grade(check, r["texto"]), **r)
+        row(cuant=label, archivo_mb=os.path.getsize(path) >> 20, rss_mb=s.rss(), carga_s=s.load_s)
+
+
 def system_info():
     m = meminfo()
     board = open("/proc/device-tree/model").read().strip("\x00\n") if os.path.exists("/proc/device-tree/model") else ""
@@ -380,10 +471,27 @@ def measure():
             if not skip("SKIP_4B"):
                 step(f"especulativa · {BIG}", lambda: bench_spec(BIG, BIG))
     step("sistema al terminar", system_info)
+    report("medir")
+
+
+def measure_quant():
+    step("sistema", system_info)
+    step("compilar llama.cpp", build)
+    for label, _, _, name in quants():
+        step(f"cuantización · {label}", lambda l=label, n=name: bench_quant(l, os.path.join(MODELS, n + ".gguf")))
+    step("sistema al terminar", system_info)
+    report("medir-cuant")
+
+
+def report(phase):
+    out = os.path.join(DIR, f"resultados_{phase}.jsonl")
+    with open(out, "w") as f:
+        f.writelines(json.dumps(r, ensure_ascii=False) + "\n" for r in RESULTS)
     log("\n=== RESULTADOS (pega desde esta línea) ===")
     for r in RESULTS:
         log(json.dumps(r, ensure_ascii=False))
     log("=== FIN RESULTADOS ===")
+    log(f"(también en {out})")
 
 
 if __name__ == "__main__":
@@ -393,5 +501,10 @@ if __name__ == "__main__":
     elif cmd == "medir":
         os.makedirs(SLOTS, exist_ok=True)
         measure()
+    elif cmd == "preparar-cuant":
+        prepare_quant()
+    elif cmd == "medir-cuant":
+        os.makedirs(SLOTS, exist_ok=True)
+        measure_quant()
     else:
         sys.exit(__doc__)

@@ -161,6 +161,21 @@ Coste de la migración: `probe.py` habla la API de Ollama (`/api/version`, `/api
 Sin medir: llama.cpp en los celulares y en las Pi 3, el modo router (`--models-dir`) y la calidad de LFM3 en encomiendas reales (solo hay una respuesta de prueba).
 Script: `deploy/bench_motor.py` (fases `preparar` y `medir`). La RAM de Ollama de esta tabla sale de la memoria disponible: el script contaba solo el proceso llamado `ollama` (dio 41 MB) y ya está corregido para sumar todos los procesos de Ollama y la memoria usada; la corrección no se ha ejecutado en hardware.
 
+### Cuantizaciones (más o menos bits por peso) — pendiente de medir en Ocelote (4-dic-2026)
+
+Todo lo medido hasta ahora iba a 4 bits (Q4_K_M), y la caché KV, en q8_0. En la Pi 4 la generación está limitada por la memoria que se lee por token, así que la velocidad es, a grandes rasgos, inversamente proporcional al tamaño del archivo (Q4_K_M de 1,06 GB → 2,5–3 tok/s, ≈3 GB/s efectivos). De ahí salen dos estrategias según el nodo:
+- **Ocelote (4 GB, con tiempo de sobra):** puede compensar **subir** de bits. LFM3 en Q8_0 pesa 1,76 GB y generaría a ≈1,8 tok/s *(est.)*, unos 4 min por respuesta de 400 tokens. En modelos de 1–2B la pérdida de calidad de 4 frente a 8 bits suele notarse más que en modelos grandes *(est.)*.
+- **Pi 3 (1 GB):** hay que **bajar**. El qwen3:0.6b de Ollama pesa 523 MB; el Q4_K_M de Unsloth, 378 MB, y el Q3_K_M, 331 MB. Por qué el de Ollama es más grande: sin verificar. Por debajo de 3 bits un modelo tan pequeño suele volverse incoherente *(est.)*.
+
+Disponible en Hugging Face (consultado el 4-dic-2026): LFM3-1.7B en Q4_K_M, Q5_K_M, Q6_K, Q8_0, BF16, NVFP4 (para tarjetas Nvidia, no sirve aquí) y **QAD-Q4_0**. Por el nombre, este último parece entrenado para conservar la calidad a 4 bits; no está comprobado en su ficha. Unsloth publica qwen3 1.7b y 0.6b de IQ1_S a Q8_0.
+
+Fase añadida a `deploy/bench_motor.py`, `preparar-cuant` y `medir-cuant`: 11 variantes de LFM3-1.7B, qwen3:1.7b y qwen3:0.6b. Las del GGUF de Ollama y el LFM3 Q4_K_M se reutilizan.
+- Descarga ≈8,5 GB y comprueba antes el espacio libre.
+- Mide cada variante con `llama-bench` (lectura y generación), su RAM y cinco peticiones de calidad sin razonamiento y a temperatura 0. Tres tienen comprobación automática: tres viñetas exactas, JSON `{"need": ...}` válido y una cuenta (5,4 €). Las otras dos se leen a ojo.
+- Duración ≈3 h *(est.)*.
+
+Probado en el portátil con un `llama-server` y un Ollama falsos (flujo completo, fallos por archivo ausente, comprobaciones automáticas) y con la API real de Hugging Face (elige el archivo correcto de cada cuantización). Sin ejecutar en la Pi. La velocidad de las variantes de 0.6b en Ocelote no representa a las Pi 3; la calidad sí.
+
 ## 5. Decisiones ya tomadas
 
 - **Encomiendas nocturnas:** las tareas se programan y se ejecutan de noche (según el horario del usuario); de día se planifica. Las capacidades de los nodos irán como acciones JSON acotadas que reparte el lobby, no como un agente en cada nodo.
